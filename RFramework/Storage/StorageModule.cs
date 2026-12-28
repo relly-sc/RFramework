@@ -15,8 +15,9 @@ namespace RFramework
         private static readonly byte[] Magic = { (byte)'U', (byte)'R', (byte)'F', (byte)'S' };
 
         private readonly object gate = new object();
+        // 在不区分大小写的文件系统上，不同拼写可能指向同一个存档及临时文件。
         private readonly Dictionary<string, SemaphoreSlim> slotLocks =
-            new Dictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
+            new Dictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
         private CancellationTokenSource shutdown = new CancellationTokenSource();
 
         private IStorageHelper helper;

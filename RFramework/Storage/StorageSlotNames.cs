@@ -8,7 +8,7 @@ namespace RFramework
 
         internal static bool IsReserved(string slotName)
         {
-            return string.Equals(slotName, AutoSave, System.StringComparison.Ordinal);
+            return string.Equals(slotName, AutoSave, System.StringComparison.OrdinalIgnoreCase);
         }
     }
 }
