@@ -500,11 +500,18 @@ namespace RFramework
         {
             List<Exception> failures = null;
             ProcessRecycleQueue(false, ref failures);
+            if (groups.Count == 0)
+            {
+                ThrowFailures("Entity module update", failures);
+                return;
+            }
+
             EntityGroup[] snapshot = new EntityGroup[groups.Count];
             groups.Values.CopyTo(snapshot, 0);
             for (int i = 0; i < snapshot.Length; i++)
             {
-                TryRun(() => snapshot[i].Update(elapseSeconds, realElapseSeconds), ref failures);
+                try { snapshot[i].Update(elapseSeconds, realElapseSeconds); }
+                catch (Exception ex) { (failures ??= new List<Exception>()).Add(ex); }
             }
 
             ThrowFailures("Entity module update", failures);

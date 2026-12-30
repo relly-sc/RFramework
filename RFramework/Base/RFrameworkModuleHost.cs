@@ -21,6 +21,12 @@ namespace RFramework
         /// </summary>
         public static int Count => OrderedModules.Count;
 
+        /// <summary>只查询已创建的模块。尚未初始化时返回 null，不改变调度表。</summary>
+        public static T GetExisting<T>() where T : class
+        {
+            return ModulesByContract.TryGetValue(typeof(T), out RFrameworkModule module) ? module as T : null;
+        }
+
         /// <summary>
         /// 获取指定契约对应的内置模块；尚未创建时通过显式映射创建。
         /// </summary>
@@ -129,7 +135,6 @@ namespace RFramework
 
             try
             {
-                if (contractType == typeof(IAdvertisementModule)) return new AdvertisementModule();
                 if (contractType == typeof(IAudioModule)) return new AudioModule();
                 if (contractType == typeof(IConfigModule)) return new ConfigModule();
                 if (contractType == typeof(IDownloadModule)) return new DownloadModule();

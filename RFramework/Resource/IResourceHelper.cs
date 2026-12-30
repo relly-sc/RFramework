@@ -4,6 +4,13 @@ using System.Threading.Tasks;
 
 namespace RFramework
 {
+    /// <summary>可选的地址别名规则。未实现时按完整地址区分资源。</summary>
+    public interface IResourceLocationNormalizer
+    {
+        /// <summary>返回底层辅助器视为同一资源的缓存地址。</summary>
+        string NormalizeLocation(string location);
+    }
+
     /// <summary>
     /// 资源辅助器接口。
     /// 封装所有引擎特定资源操作，由 Runtime 层实现，ResourceModule 通过此接口与引擎底层解耦。

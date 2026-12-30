@@ -17,4 +17,11 @@ namespace RFramework
         /// <summary>将旧版本数据迁移到目标版本。</summary>
         T Migrate(T data, int fromVersion, int targetVersion);
     }
+
+    /// <summary>旧档无法直接反序列化为当前类型时，由迁移器先读取旧结构，再执行 Migrate。</summary>
+    public interface IStorageLegacyReader<T> : IStorageMigration<T>
+    {
+        /// <summary>按旧版本读取已解封的序列化内容，返回用于迁移的对象。不得保留输入缓冲区。</summary>
+        T DeserializeLegacy(IStorageSerializer serializer, byte[] data, int fromVersion);
+    }
 }

@@ -76,7 +76,7 @@ namespace RFramework
                 return false;
             }
 
-            toRemove.Add(fsmBase);
+            if (!toRemove.Contains(fsmBase)) toRemove.Add(fsmBase);
             return true;
         }
 
@@ -130,6 +130,7 @@ namespace RFramework
                     }
                     finally
                     {
+                        toAdd.Remove(toRemove[i]);
                         fsms.Remove(toRemove[i]);
                     }
                 }

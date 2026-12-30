@@ -49,9 +49,9 @@ namespace RFramework
         /// 设置依赖模块引用。
         /// </summary>
         /// <param name="resourceModule">资源模块，用于加载音频资源。</param>
-        /// <param name="eventModule">事件模块（预留）。</param>
-        /// <param name="poolModule">对象池模块（预留）。</param>
-        void SetDependencies(IResourceModule resourceModule, IEventModule eventModule, IPoolModule poolModule);
+        /// <param name="eventModule">事件模块（兼容旧调用，无需传入）。</param>
+        /// <param name="poolModule">对象池模块（兼容旧调用，无需传入）。</param>
+        void SetDependencies(IResourceModule resourceModule, IEventModule eventModule = null, IPoolModule poolModule = null);
 
         /// <summary>
         /// 设置音频辅助器。

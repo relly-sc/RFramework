@@ -127,9 +127,17 @@ namespace RFramework
                 }
             }
 
-            active.Add(obj);
-            InvokeSpawn(obj);
-            return obj;
+            if (!active.Add(obj)) throw new RFrameworkException("Object is already active.");
+            try
+            {
+                InvokeSpawn(obj);
+                return obj;
+            }
+            catch (Exception failure)
+            {
+                if (active.Remove(obj)) DestroyFailedObject(obj, failure);
+                throw;
+            }
         }
 
         /// <summary>
@@ -201,11 +209,9 @@ namespace RFramework
         /// </summary>
         public void ReleaseUnused()
         {
-            while (available.Count > 0)
-            {
-                T obj = available.Pop();
-                DestroyObject(obj);
-            }
+            List<Exception> failures = null;
+            while (available.Count > 0) TryDestroy(available.Pop(), ref failures);
+            if (failures != null) throw new AggregateException(failures);
         }
 
         /// <summary>
@@ -226,15 +232,10 @@ namespace RFramework
                 active.Clear();
                 available.Clear();
 
-                foreach (T obj in activeSnapshot)
-                {
-                    DestroyObject(obj);
-                }
-
-                foreach (T obj in availableSnapshot)
-                {
-                    DestroyObject(obj);
-                }
+                List<Exception> failures = null;
+                foreach (T obj in activeSnapshot) TryDestroy(obj, ref failures);
+                foreach (T obj in availableSnapshot) TryDestroy(obj, ref failures);
+                if (failures != null) throw new AggregateException(failures);
             }
             finally
             {
@@ -274,15 +275,28 @@ namespace RFramework
         /// </summary>
         private void InvokeUnspawn(T obj)
         {
-            if (autoPoolable)
+            try
             {
-                ((IPoolable)obj).OnUnspawn();
+                if (autoPoolable) ((IPoolable)obj).OnUnspawn();
+                onUnspawn?.Invoke(obj);
             }
+            catch (Exception failure)
+            {
+                DestroyFailedObject(obj, failure);
+                throw;
+            }
+        }
 
-            if (onUnspawn != null)
-            {
-                onUnspawn(obj);
-            }
+        private void DestroyFailedObject(T obj, Exception failure)
+        {
+            try { DestroyObject(obj); }
+            catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
+        }
+
+        private void TryDestroy(T obj, ref List<Exception> failures)
+        {
+            try { DestroyObject(obj); }
+            catch (Exception ex) { (failures ??= new List<Exception>()).Add(ex); }
         }
 
         /// <summary>

@@ -141,20 +141,14 @@ namespace RFramework
                 await resourceModule.LoadSceneAsync(assetName, sceneMode, activateOnLoad, priority, onProgress);
 
                 loadingSceneNames.Remove(assetName);
-                loadedSceneNames.Add(assetName);
-
-                // Single 模式替换当前主场景
                 if (sceneMode == 0)
                 {
-                    string previousScene = CurrentSceneName;
+                    // Single 成功后主场景和所有叠加场景都已被替换。
+                    loadedSceneNames.Clear();
                     CurrentSceneName = assetName;
-
-                    // 移除被替换的旧场景
-                    if (previousScene != null)
-                    {
-                        loadedSceneNames.Remove(previousScene);
-                    }
                 }
+
+                loadedSceneNames.Add(assetName);
 
                 float duration = (float)(DateTime.UtcNow.Ticks - startTimestamp) / 10000000f;
 

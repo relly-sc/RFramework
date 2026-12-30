@@ -246,7 +246,7 @@ namespace RFramework
                         RestorePartialLength(partialPath, offset);
                         if (await IsValidFileAsync(partialPath, options, ct))
                         {
-                            CommitPartialFile(partialPath, fullPath, options.OverwriteExisting);
+                            DownloadFileCommit.Commit(partialPath, fullPath, options.OverwriteExisting);
                             return await CompleteDownloadAsync(
                                 fullPath, options, resumed, requestCount, progress, ct);
                         }
@@ -288,7 +288,7 @@ namespace RFramework
                         File.Delete(partialPath);
                         throw;
                     }
-                    CommitPartialFile(partialPath, fullPath, options.OverwriteExisting);
+                    DownloadFileCommit.Commit(partialPath, fullPath, options.OverwriteExisting);
                     return await CompleteDownloadAsync(
                         fullPath, options, resumed, requestCount, progress, ct);
                 }
@@ -486,35 +486,6 @@ namespace RFramework
             return value.Replace("-", string.Empty).Replace(" ", string.Empty).Trim();
         }
 
-        private static void CommitPartialFile(string partialPath, string targetPath, bool overwrite)
-        {
-            if (!File.Exists(targetPath))
-            {
-                File.Move(partialPath, targetPath);
-                return;
-            }
-
-            if (!overwrite)
-            {
-                throw new RFrameworkException($"DownloadModule: target file already exists: '{targetPath}'.");
-            }
-
-            try
-            {
-                File.Replace(partialPath, targetPath, null);
-            }
-            catch (PlatformNotSupportedException)
-            {
-                File.Delete(targetPath);
-                File.Move(partialPath, targetPath);
-            }
-            catch (IOException)
-            {
-                File.Delete(targetPath);
-                File.Move(partialPath, targetPath);
-            }
-        }
-
         private static void RestorePartialLength(string partialPath, long length)
         {
             if (!File.Exists(partialPath))
@@ -601,10 +572,8 @@ namespace RFramework
                 }
 
                 Directory.Move(temporaryDirectory, destinationDirectory);
-                if (destinationMoved)
-                {
-                    Directory.Delete(backupDirectory, true);
-                }
+                // 新目录已提交，备份清理失败不能回滚部分删除的旧目录。
+                if (destinationMoved) TryDeleteDirectory(backupDirectory);
             }
             catch (Exception ex) when (!(ex is OperationCanceledException))
             {
@@ -621,10 +590,6 @@ namespace RFramework
             finally
             {
                 TryDeleteDirectory(temporaryDirectory);
-                if (Directory.Exists(destinationDirectory))
-                {
-                    TryDeleteDirectory(backupDirectory);
-                }
             }
         }
 

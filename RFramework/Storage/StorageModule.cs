@@ -14,10 +14,16 @@ namespace RFramework
         private const byte FormatVersion = 1;
         private static readonly byte[] Magic = { (byte)'U', (byte)'R', (byte)'F', (byte)'S' };
 
+        private sealed class SlotState
+        {
+            public readonly SemaphoreSlim Lock = new SemaphoreSlim(1, 1);
+            public bool PreserveBackup;
+        }
+
         private readonly object gate = new object();
         // 在不区分大小写的文件系统上，不同拼写可能指向同一个存档及临时文件。
-        private readonly Dictionary<string, SemaphoreSlim> slotLocks =
-            new Dictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, SlotState> slots =
+            new Dictionary<string, SlotState>(StringComparer.OrdinalIgnoreCase);
         private CancellationTokenSource shutdown = new CancellationTokenSource();
 
         private IStorageHelper helper;
@@ -83,13 +89,13 @@ namespace RFramework
                     slotName, StorageExceptionReason.InvalidArgument, "Storage data is invalid.");
             }
 
-            SemaphoreSlim slotLock = GetSlotLock(slotName);
+            SlotState slot = GetSlot(slotName);
             using (CancellationTokenSource linked =
                 CancellationTokenSource.CreateLinkedTokenSource(ct, shutdown.Token))
             {
                 try
                 {
-                    await slotLock.WaitAsync(linked.Token).ConfigureAwait(false);
+                    await slot.Lock.WaitAsync(linked.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -151,9 +157,11 @@ namespace RFramework
 
                         try
                         {
+                            // 自动恢复后的首次成功提交不能用坏主档轮换掉刚读出的备份。
                             await RequireHelper().WriteAtomicAsync(
-                                slotName, payload, effective.CreateBackup, linked.Token)
+                                slotName, payload, effective.CreateBackup && !slot.PreserveBackup, linked.Token)
                                 .ConfigureAwait(false);
+                            slot.PreserveBackup = false;
                             return StorageResult.Success(slotName, effective.Version, payload.Length);
                         }
                         catch (OperationCanceledException)
@@ -174,7 +182,7 @@ namespace RFramework
                 }
                 finally
                 {
-                    slotLock.Release();
+                    slot.Lock.Release();
                 }
             }
         }
@@ -209,13 +217,13 @@ namespace RFramework
                 return StorageLoadResult<T>.Failure(slotName, failure.Reason, failure.Message);
             }
 
-            SemaphoreSlim slotLock = GetSlotLock(slotName);
+            SlotState slot = GetSlot(slotName);
             using (CancellationTokenSource linked =
                 CancellationTokenSource.CreateLinkedTokenSource(ct, shutdown.Token))
             {
                 try
                 {
-                    await slotLock.WaitAsync(linked.Token).ConfigureAwait(false);
+                    await slot.Lock.WaitAsync(linked.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -227,6 +235,7 @@ namespace RFramework
                 {
                     StorageLoadResult<T> primary = await LoadCoreAsync<T>(
                         slotName, backupOnly, effective, migration, linked.Token).ConfigureAwait(false);
+                    if (!backupOnly && primary.Succeeded) slot.PreserveBackup = false;
                     if (backupOnly || primary.Succeeded || !effective.RecoverFromBackup
                         || primary.Reason == StorageExceptionReason.Cancelled
                         // 配置或版本问题不是主档损坏，不能静默采用较旧的进度。
@@ -240,12 +249,13 @@ namespace RFramework
 
                     StorageLoadResult<T> backup = await LoadCoreAsync<T>(
                         slotName, true, effective, migration, linked.Token).ConfigureAwait(false);
+                    if (backup.Succeeded) slot.PreserveBackup = true;
                     return backup.Succeeded || backup.Reason == StorageExceptionReason.Cancelled
                         ? backup : primary;
                 }
                 finally
                 {
-                    slotLock.Release();
+                    slot.Lock.Release();
                 }
             }
         }
@@ -259,21 +269,22 @@ namespace RFramework
                     StorageExceptionReason.InvalidArgument, "Storage slot name is invalid.");
             }
 
-            SemaphoreSlim slotLock = GetSlotLock(slotName);
+            SlotState slot = GetSlot(slotName);
             using (CancellationTokenSource linked =
                 CancellationTokenSource.CreateLinkedTokenSource(ct, shutdown.Token))
             {
                 try
                 {
-                    await slotLock.WaitAsync(linked.Token).ConfigureAwait(false);
+                    await slot.Lock.WaitAsync(linked.Token).ConfigureAwait(false);
                     try
                     {
                         await RequireHelper().DeleteAsync(slotName, linked.Token).ConfigureAwait(false);
+                        slot.PreserveBackup = false;
                         return StorageResult.Success(slotName, 0, 0L);
                     }
                     finally
                     {
-                        slotLock.Release();
+                        slot.Lock.Release();
                     }
                 }
                 catch (OperationCanceledException)
@@ -433,6 +444,7 @@ namespace RFramework
                 }
 
                 T data;
+                bool needsMigration = storedVersion < options.Version;
                 try
                 {
                     // 先识别版本过新，避免旧序列化器把不兼容数据误报为损坏并回退备份。
@@ -443,10 +455,24 @@ namespace RFramework
                             "Storage version is newer than the current application supports.");
                     }
 
-                    data = RequireSerializer().Deserialize<T>(serialized);
+                    if (needsMigration && migration == null)
+                    {
+                        return StorageLoadResult<T>.Failure(slotName,
+                            StorageExceptionReason.MigrationFailed,
+                            "Storage data requires a migration, but no migration is installed.");
+                    }
+
+                    IStorageSerializer currentSerializer = RequireSerializer();
+                    data = needsMigration && migration is IStorageLegacyReader<T> reader
+                        ? reader.DeserializeLegacy(currentSerializer, serialized, storedVersion)
+                        : currentSerializer.Deserialize<T>(serialized);
                 }
                 catch (Exception exception)
                 {
+                    // 旧结构不兼容不能当成本版本文件损坏，避免降级到其他进度。
+                    if (needsMigration)
+                        return LoadFail<T>(slotName, StorageExceptionReason.MigrationFailed,
+                            "Storage legacy data conversion failed.", exception);
                     return LoadFail<T>(slotName, StorageExceptionReason.SerializationFailed,
                         "Storage deserialization failed.", exception);
                 }
@@ -455,15 +481,8 @@ namespace RFramework
                     Clear(serialized);
                 }
 
-                if (storedVersion < options.Version)
+                if (needsMigration)
                 {
-                    if (migration == null)
-                    {
-                        return StorageLoadResult<T>.Failure(slotName,
-                            StorageExceptionReason.MigrationFailed,
-                            "Storage data requires a migration, but no migration is installed.");
-                    }
-
                     try
                     {
                         data = migration.Migrate(data, storedVersion, options.Version);
@@ -689,14 +708,14 @@ namespace RFramework
                 && slotName.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
         }
 
-        private SemaphoreSlim GetSlotLock(string slotName)
+        private SlotState GetSlot(string slotName)
         {
             lock (gate)
             {
-                if (!slotLocks.TryGetValue(slotName, out SemaphoreSlim value))
+                if (!slots.TryGetValue(slotName, out SlotState value))
                 {
-                    value = new SemaphoreSlim(1, 1);
-                    slotLocks.Add(slotName, value);
+                    value = new SlotState();
+                    slots.Add(slotName, value);
                 }
                 return value;
             }

@@ -403,12 +403,13 @@ namespace RFramework
                 TimeoutMs = defaultTimeoutMs
             };
 
+            string temporary = savePath + ".downloading." + Guid.NewGuid().ToString("N");
             try
             {
                 IProgress<WebDownloadProgress> byteProgress = progress == null
                     ? null
                     : new FileProgressAdapter(progress);
-                WebResponse response = await SendCoreDownloadAsync(request, savePath, false, byteProgress, ct);
+                WebResponse response = await SendCoreDownloadAsync(request, temporary, false, byteProgress, ct);
                 if (response == null || !response.IsSuccess)
                 {
                     throw new RFrameworkException(string.Format(
@@ -416,16 +417,17 @@ namespace RFramework
                         response?.StatusCode ?? 0,
                         response?.ErrorMessage ?? "No response"));
                 }
+
+                ct.ThrowIfCancellationRequested();
+                DownloadFileCommit.Commit(temporary, savePath, true);
             }
             catch (OperationCanceledException ex)
             {
-                TryDeleteFile(savePath);
                 throw new RFrameworkException("WebRequestModule: download file cancelled or timeout.", ex);
             }
-            catch
+            finally
             {
-                TryDeleteFile(savePath);
-                throw;
+                TryDeleteFile(temporary);
             }
         }
 

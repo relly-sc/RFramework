@@ -66,9 +66,11 @@ namespace RFramework
         internal override void Tick(float elapseSeconds, float realElapseSeconds)
         {
             // 持锁仅做出队，释放锁后再执行回调，避免持锁期间阻塞 FireAsync 入队或死锁
-            List<Action> toInvoke = new List<Action>();
+            List<Action> toInvoke;
             lock (queueLock)
             {
+                if (asyncQueue.Count == 0) return;
+                toInvoke = new List<Action>(asyncQueue.Count);
                 while (asyncQueue.Count > 0)
                 {
                     toInvoke.Add(asyncQueue.Dequeue());

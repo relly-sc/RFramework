@@ -121,6 +121,8 @@ subscriptions.Dispose();
 
 ## 存档读取与恢复
 
+旧版 DTO 结构不兼容时可通过 `IStorageLegacyReader<T>.DeserializeLegacy` 先读取旧结构，再执行迁移。槽位列表中的 `HasPrimary` 和 `HasBackup` 分别表示主档和备份存在。自动恢复后首次成功保存保留原备份；显式只读备份不改变轮换策略。
+
 `IStorageModule.LoadAsync<T>()` 的成功结果不包含游戏业务规则校验。业务应先校验临时 DTO，
 通过后才替换当前对局；若数据非法，可显式调用 `LoadBackupAsync<T>()` 并再次校验备份。
 备份接口使用原槽位名称和相同的槽位锁，复用认证、解压、反序列化与迁移，
@@ -134,7 +136,7 @@ subscriptions.Dispose();
 `Security` 提供通用能力，不承诺不可破解：
 
 - `DefaultDataProtector`：加密并认证 Config、Storage 等本地数据。
-- `IKeyProvider` / `IKeyStore`：由宿主决定密钥来源和平台安全存储。
+- `IKeyProvider`：由宿主提供对应用途的密钥。纯 C# 层不生成设备密钥，也不访问 Unity 资源；Unity 入口使用独立项目存档密钥。
 - `ProtectedInt`、`ProtectedLong`、`ProtectedFloat`：提高常规内存扫描和直接篡改成本，并通过 `MemoryTamperEvent` 报告校验失败。
 
 这些能力适合基础离线防护，不能替代服务端权威校验、平台安全模块或针对高价值数据的专门安全设计。

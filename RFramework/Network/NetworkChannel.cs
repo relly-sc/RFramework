@@ -40,6 +40,8 @@ namespace RFramework
         /// 是否正在连接中（防止并发重入连接覆盖回调）。
         /// </summary>
         private bool isConnecting;
+        private TaskCompletionSource<bool> connection;
+        private CancellationTokenRegistration cancellation;
 
         /// <summary>
         /// 是否正在尝试重连（防止重复重连）。
@@ -54,12 +56,12 @@ namespace RFramework
         /// <summary>
         /// 心跳间隔（秒）。
         /// </summary>
-        private float heartbeatInterval = 5f;
+        private float heartbeatInterval;
 
         /// <summary>
         /// 是否启用自动重连。
         /// </summary>
-        private bool autoReconnect = true;
+        private bool autoReconnect;
 
         /// <summary>
         /// 重连间隔（秒）。
@@ -148,8 +150,10 @@ namespace RFramework
         /// <inheritdoc/>
         public void SetHelper(INetworkHelper helper)
         {
+            if (ReferenceEquals(helper, networkHelper)) return;
             if (networkHelper != null)
             {
+                Disconnect();
                 UnbindHelper();
             }
 
@@ -174,6 +178,8 @@ namespace RFramework
                 throw new RFrameworkException(string.Format("Network helper is not set for channel '{0}'.", Name));
             }
 
+            if (ct.IsCancellationRequested) return Task.FromCanceled(ct);
+            if (connection?.Task.IsCanceled == true) Disconnect();
             if (isConnected)
             {
                 return Task.CompletedTask;
@@ -190,123 +196,93 @@ namespace RFramework
             disposed = false;
             isConnecting = true;
 
-            TaskCompletionSource<bool> tcs = new TaskCompletionSource<bool>();
-
-            // 取消令牌触发时：真正废弃底层连接（而非仅取消 Task），并标记连接终止
-            CancellationTokenRegistration cancelReg = ct.Register(() =>
+            var attempt = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            connection = attempt;
+            // 令牌可能从工作线程取消。先结束等待，底层操作和事件统一回到轮询线程。
+            cancellation = ct.Register(() =>
             {
-                AbortConnectAttempt();
-                tcs.TrySetCanceled();
+                if (attempt.TrySetCanceled())
+                {
+                    EnqueueCallback(() =>
+                    {
+                        if (connection == attempt) Disconnect();
+                    }, true);
+                }
             });
 
-            // 连接成功（统一马歇尔到主线程执行，避免跨线程触碰 Event/Timer）
-            networkHelper.OnConnected = () =>
+            networkHelper.OnConnected = () => EnqueueCallback(() =>
             {
-                EnqueueCallback(() =>
-                {
-                    isConnecting = false;
-                    isConnected = true;
-                    cancelReg.Dispose();
-                    StartHeartbeat();
-                    eventModule?.FireSafely(new NetworkConnectedEvent(Name));
-                    tcs.TrySetResult(true);
-                }, true);
-            };
+                if (connection != attempt || !isConnecting) return;
+                cancellation.Dispose();
+                if (attempt.Task.IsCanceled) return;
+                isConnecting = false;
+                isConnected = true;
+                StartHeartbeat();
+                attempt.TrySetResult(true);
+                eventModule?.FireSafely(new NetworkConnectedEvent(Name));
+            }, true);
 
-            // 连接断开
-            networkHelper.OnDisconnected = () =>
+            networkHelper.OnDisconnected = () => EnqueueCallback(() =>
             {
-                EnqueueCallback(() =>
+                if (connection != attempt || attempt.Task.IsCanceled) return;
+                if (isConnected)
                 {
-                    if (!isConnected)
-                    {
-                        isConnecting = false;
-                        cancelReg.Dispose();
-                        if (disposed)
-                        {
-                            tcs.TrySetCanceled();
-                            return;
-                        }
-
-                        tcs.TrySetException(new RFrameworkException(
-                            string.Format("Failed to connect to {0}:{1} [{2}].", ip, port, Name)));
-                        return;
-                    }
-
+                    connection = null;
                     HandleDisconnected();
-                }, true);
-            };
-
-            // 错误回调
-            networkHelper.OnError = (msg) =>
-            {
-                EnqueueCallback(() =>
+                }
+                else
                 {
-                    if (!isConnected)
-                    {
-                        isConnecting = false;
-                        cancelReg.Dispose();
-                        tcs.TrySetException(new RFrameworkException(string.Format("Connect error [{0}]: {1}", Name, msg)));
-                    }
-                    else
-                    {
-                        eventModule?.FireSafely(new NetworkErrorEvent(Name, msg));
-                    }
-                }, isConnecting);
-            };
+                    FailConnection(attempt, $"Failed to connect to {ip}:{port} [{Name}].");
+                }
+            }, true);
+
+            networkHelper.OnError = message => EnqueueCallback(() =>
+            {
+                if (connection != attempt || attempt.Task.IsCanceled) return;
+                if (isConnected) eventModule?.FireSafely(new NetworkErrorEvent(Name, message));
+                else FailConnection(attempt, $"Connect error [{Name}]: {message}");
+            }, isConnecting);
 
             try
             {
-                networkHelper.Connect(ip, port);
+                if (!attempt.Task.IsCanceled) networkHelper.Connect(ip, port);
             }
             catch (Exception ex)
             {
-                isConnecting = false;
-                cancelReg.Dispose();
-                tcs.TrySetException(new RFrameworkException(
-                    string.Format("Connect exception [{0}]: {1}", Name, ex.Message)));
+                FailConnection(attempt, $"Connect exception [{Name}]: {ex.Message}");
             }
 
-            return tcs.Task;
+            return attempt.Task;
         }
 
         /// <inheritdoc/>
         public void Disconnect()
         {
             bool wasConnected = isConnected;
+            bool active = isConnected || isConnecting;
             disposed = true;
+            isConnected = false;
+            isConnecting = false;
             StopHeartbeat();
             CancelReconnect();
             isReconnecting = false;
-
-            if (networkHelper != null && (isConnected || isConnecting))
-            {
-                networkHelper.Disconnect();
-            }
-
-            isConnected = false;
-            isConnecting = false;
-
-            if (wasConnected)
-            {
-                eventModule?.FireSafely(new NetworkDisconnectedEvent(Name));
-            }
+            var previous = connection;
+            connection = null;
+            cancellation.Dispose();
+            previous?.TrySetCanceled();
+            if (active) networkHelper?.Disconnect();
+            if (wasConnected) eventModule?.FireSafely(new NetworkDisconnectedEvent(Name));
         }
 
-        /// <summary>
-        /// 中止"连接中"状态。连接尚未建立（isConnected==false）时，若仅依赖
-        /// <see cref="Disconnect"/> 的 isConnected 守卫会跳过底层 socket 断开，
-        /// 导致取消无法终止正在进行的连接尝试。此处无条件废弃底层连接。
-        /// </summary>
-        private void AbortConnectAttempt()
+        private void FailConnection(TaskCompletionSource<bool> attempt, string message)
         {
+            if (connection != attempt) return;
+            cancellation.Dispose();
+            if (attempt.Task.IsCanceled) return;
             isConnecting = false;
-            disposed = true;
-            StopHeartbeat();
-            CancelReconnect();
-            isReconnecting = false;
+            connection = null;
+            attempt.TrySetException(new RFrameworkException(message));
             networkHelper?.Disconnect();
-            isConnected = false;
         }
 
         /// <inheritdoc/>
@@ -522,7 +498,7 @@ namespace RFramework
             }
             catch
             {
-                if (!disposed)
+                if (!disposed && isReconnecting && !isConnecting && !isConnected)
                 {
                     StartReconnect();
                 }

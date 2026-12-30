@@ -58,11 +58,11 @@ namespace RFramework
         /// <summary>
         /// 资源缓存键：规范化路径 + 资源类型。
         /// 同一路径以不同泛型类型加载时视为不同资源（避免类型不匹配却返回 null 且引用计数仍 +1）；
-        /// 规范化路径使 "A" 与 "A.prefab" 映射到同一条缓存记录，避免重复缓存与重复释放。
+        /// 仅由明确支持别名的辅助器合并地址。
         /// </summary>
         private readonly struct AssetCacheKey : IEquatable<AssetCacheKey>
         {
-            /// <summary>规范化后的资源路径（已去扩展名）。</summary>
+            /// <summary>辅助器定义的缓存地址。</summary>
             public readonly string Location;
 
             /// <summary>资源类型。</summary>
@@ -98,15 +98,20 @@ namespace RFramework
         private readonly Dictionary<AssetCacheKey, CachedAsset> loadedAssets =
             new Dictionary<AssetCacheKey, CachedAsset>();
 
-        /// <summary>正在加载中的资源并发去重：AssetCacheKey → TCS 列表</summary>
-        private readonly Dictionary<AssetCacheKey, List<TaskCompletionSource<CachedAsset>>> pendingLoads =
-            new Dictionary<AssetCacheKey, List<TaskCompletionSource<CachedAsset>>>();
+        private sealed class PendingLoad
+        {
+            public readonly List<TaskCompletionSource<CachedAsset>> Waiters = new List<TaskCompletionSource<CachedAsset>>();
+            public readonly CancellationTokenSource Cancellation = new CancellationTokenSource();
+            // 最后一个等待者取消后才创建，同地址重试须等旧句柄清理完毕。
+            public TaskCompletionSource<bool> Drained;
+        }
+
+        private readonly Dictionary<AssetCacheKey, PendingLoad> pendingLoads =
+            new Dictionary<AssetCacheKey, PendingLoad>();
 
         /// <summary>保护 loadedAssets / pendingLoads 跨线程访问的锁（底层加载续体可能在线程池线程上执行）。</summary>
         private readonly object loadLock = new object();
 
-        /// <summary>模块级取消令牌源。关闭时触发，使所有在飞底层加载（含等待中的 Task）随模块一起终止。</summary>
-        private readonly CancellationTokenSource moduleCts = new CancellationTokenSource();
 
         /// <summary>已加载的场景 location 集合</summary>
         private readonly HashSet<string> loadedScenes = new HashSet<string>();
@@ -132,6 +137,8 @@ namespace RFramework
 
             /// <summary>引用计数</summary>
             public int RefCount;
+            public bool Queued;
+            public AssetCacheKey Key;
 
             /// <summary>是否可以被释放（引用计数为 0）</summary>
             public bool CanRelease
@@ -215,7 +222,7 @@ namespace RFramework
                 return Task.CompletedTask;
             }
 
-            if (initializationTask != null)
+            if (initializationTask != null && !initializationTask.IsCompleted)
             {
                 return initializationTask;
             }
@@ -280,139 +287,135 @@ namespace RFramework
                 throw new OperationCanceledException(ct.IsCancellationRequested ? ct : CancellationToken.None);
             }
 
-            string normalized = NormalizeLocation(location);
-            Type assetType = typeof(T);
-            AssetCacheKey key = new AssetCacheKey(normalized, assetType);
-
-            // 单锁原子决策：缓存命中 / 加入等待列表 / 登记为首个加载者，三者互斥，
-            // 避免双首调用竞态导致 pendingLoads 被覆盖。
-            TaskCompletionSource<CachedAsset> waitTcs = null;
+            AssetCacheKey key = new AssetCacheKey(NormalizeLocation(location), typeof(T));
+            PendingLoad batch = null;
+            Task previousCleanup = null;
+            TaskCompletionSource<CachedAsset> waiter = null;
+            CachedAsset cached;
+            bool start = false;
             lock (loadLock)
             {
-                if (loadedAssets.TryGetValue(key, out CachedAsset cached))
+                if (loadedAssets.TryGetValue(key, out cached))
                 {
                     cached.RefCount++;
-                    onProgress?.Report(1f);
-                    return cached.Asset as T;
-                }
-
-                if (pendingLoads.TryGetValue(key, out List<TaskCompletionSource<CachedAsset>> tcsList))
-                {
-                    waitTcs = new TaskCompletionSource<CachedAsset>(
-                        TaskCreationOptions.RunContinuationsAsynchronously);
-                    tcsList.Add(waitTcs);
                 }
                 else
                 {
-                    pendingLoads[key] = new List<TaskCompletionSource<CachedAsset>>();
+                    if (!pendingLoads.TryGetValue(key, out batch) || batch.Drained != null)
+                    {
+                        previousCleanup = batch?.Drained?.Task;
+                        batch = new PendingLoad();
+                        pendingLoads[key] = batch;
+                        start = true;
+                    }
+
+                    waiter = new TaskCompletionSource<CachedAsset>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    batch.Waiters.Add(waiter);
                 }
             }
 
-            // 等待者：仅操作本等待者 TCS，注册调用方与模块两层令牌，互不干扰共享加载
-            if (waitTcs != null)
+            if (waiter != null)
             {
-                onProgress?.Report(0f);
-                using (ct.Register(() => waitTcs.TrySetCanceled()))
-                using (moduleCts.Token.Register(() => waitTcs.TrySetCanceled()))
+                using (ct.Register(() => CancelWaiter(batch, waiter)))
                 {
-                    try
+                    if (start)
                     {
-                        CachedAsset result = await waitTcs.Task;
-                        lock (loadLock)
-                        {
-                            result.RefCount++;
-                        }
+                        _ = LoadSharedAsync<T>(key, location, priority, batch, previousCleanup, onProgress);
+                    }
 
-                        onProgress?.Report(1f);
-                        return result.Asset as T;
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        // 调用方或模块关闭取消，直接重抛（不影响共享加载与引用计数）
-                        throw;
-                    }
+                    cached = await waiter.Task;
                 }
-            }
-
-            // 首个加载者：合并调用方 ct 与模块关闭令牌，确保关闭/取消时底层真正终止
-            CancellationTokenSource linkedCts = null;
-            CancellationToken effectiveCt = ct;
-            if (ct != CancellationToken.None)
-            {
-                linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, moduleCts.Token);
-                effectiveCt = linkedCts.Token;
-            }
-            else
-            {
-                effectiveCt = moduleCts.Token;
             }
 
             try
             {
-                // 透传 effectiveCt：调用方或模块关闭取消时由底层在合适时机抛出
-                object asset = await helper.LoadAssetAsync(
-                    location, assetType, priority, effectiveCt, onProgress);
+                if (isShutdown) throw new OperationCanceledException();
+                if (!start) onProgress?.Report(1f);
+                return (T)cached.Asset;
+            }
+            catch
+            {
+                lock (loadLock) ReleaseReferenceUnsafe(cached);
+                throw;
+            }
+        }
 
-                // 底层加载完成后才发生取消/关闭：释放资源并抛取消，避免写回已清空的缓存（缓存"复活"）
-                if (isShutdown || ct.IsCancellationRequested || moduleCts.IsCancellationRequested)
+        private void CancelWaiter(PendingLoad batch, TaskCompletionSource<CachedAsset> waiter)
+        {
+            bool cancel;
+            lock (loadLock)
+            {
+                if (!waiter.TrySetCanceled()) return;
+                batch.Waiters.Remove(waiter);
+                cancel = batch.Waiters.Count == 0;
+                if (cancel)
+                    batch.Drained = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            if (cancel)
+            {
+                try { batch.Cancellation.Cancel(); }
+                catch (ObjectDisposedException) { } // 加载可能刚好完成。
+            }
+        }
+
+        private async Task LoadSharedAsync<T>(AssetCacheKey key, string location, uint priority,
+            PendingLoad batch, Task previousCleanup, IProgress<float> progress) where T : class
+        {
+            object asset = null;
+            try
+            {
+                if (previousCleanup != null) await previousCleanup;
+                CancellationToken token = batch.Cancellation.Token;
+                token.ThrowIfCancellationRequested();
+                asset = await helper.LoadAssetAsync(location, typeof(T), priority, token, progress);
+                token.ThrowIfCancellationRequested();
+                if (!(asset is T))
                 {
-                    if (asset != null)
-                    {
-                        helper?.ReleaseAsset(location, assetType);
-                    }
-
-                    throw new OperationCanceledException();
+                    throw new RFrameworkException($"LoadAssetAsync<{typeof(T).Name}> failed or returned incompatible type: {location}");
                 }
 
-                if (asset != null)
+                lock (loadLock)
                 {
-                    if (!(asset is T))
+                    if (isShutdown || batch.Waiters.Count == 0) throw new OperationCanceledException();
+                    // 在唤醒调用方前一次性占用所有引用。续体只允许异步运行。
+                    var result = new CachedAsset
                     {
-                        helper?.ReleaseAsset(location, assetType);
-                        throw new RFrameworkException(
-                            $"LoadAssetAsync<{assetType.Name}> returned incompatible asset type " +
-                            $"'{asset.GetType().Name}' for: {location}");
-                    }
-
-                    CachedAsset newCached = new CachedAsset
-                    {
-                        Location = location,
-                        Asset = asset,
-                        AssetType = assetType,
-                        RefCount = 1 // 初始引用计数为 1（当前调用者）
+                        Key = key, Location = location, AssetType = typeof(T), Asset = asset,
+                        RefCount = batch.Waiters.Count
                     };
-
-                    List<TaskCompletionSource<CachedAsset>> waiters = StoreLoadedAssetAndDetachWaiters(key, newCached);
-                    CompleteWaiters(waiters, newCached, null, false);
-
-                    return newCached.Asset as T;
+                    loadedAssets.Add(key, result);
+                    pendingLoads.Remove(key);
+                    foreach (var waiter in batch.Waiters) waiter.TrySetResult(result);
                 }
-
-                // 加载返回 null：视为失败，catch 会统一分发失败事件并通知等待者。
-                RFrameworkException loadException = new RFrameworkException(
-                    $"LoadAssetAsync<{assetType.Name}> failed: {location}");
-                CompleteWaiters(DetachPendingLoads(key), null, loadException, false);
-                throw loadException;
             }
             catch (Exception ex)
             {
-                if (ex is OperationCanceledException)
+                bool cancelled = ex is OperationCanceledException || isShutdown;
+                try
                 {
-                    // 取消：仅将等待者一并取消，不视为加载失败，不派发失败事件
-                    CompleteWaiters(DetachPendingLoads(key), null, null, true);
+                    if (asset != null) helper?.ReleaseAsset(location, typeof(T));
                 }
-                else
+                finally
                 {
-                    // 先完成等待者，再分发外部事件。事件订阅者异常不应使并发调用方永久等待。
-                    CompleteWaiters(DetachPendingLoads(key), null, ex, false);
-                    FireLoadFailedEvent<T>(location, ex.Message);
+                    lock (loadLock)
+                    {
+                        if (pendingLoads.TryGetValue(key, out var current) && current == batch)
+                            pendingLoads.Remove(key);
+                        foreach (var waiter in batch.Waiters)
+                        {
+                            if (cancelled) waiter.TrySetCanceled();
+                            else waiter.TrySetException(ex);
+                        }
+                        batch.Drained?.TrySetResult(true);
+                    }
                 }
 
-                throw;
+                if (!cancelled) FireLoadFailedEvent<T>(location, ex.Message);
             }
             finally
             {
-                linkedCts?.Dispose();
+                batch.Cancellation.Dispose();
             }
         }
 
@@ -475,6 +478,7 @@ namespace RFramework
                 Location = location,
                 Asset = asset,
                 AssetType = typeof(T),
+                Key = key,
                 RefCount = 1
             };
 
@@ -551,11 +555,10 @@ namespace RFramework
             // 查找对应的 CachedAsset
             lock (loadLock)
             {
-                AssetCacheKey matchedKey = default;
                 CachedAsset matchedAsset = null;
                 foreach (KeyValuePair<AssetCacheKey, CachedAsset> kv in loadedAssets)
                 {
-                    if (kv.Value.Asset == asset)
+                    if (!kv.Value.CanRelease && kv.Value.Asset == asset)
                     {
                         if (matchedAsset != null)
                         {
@@ -563,14 +566,13 @@ namespace RFramework
                                 "UnloadAsset(object) is ambiguous for this asset. Use UnloadAsset<T>(location).");
                         }
 
-                        matchedKey = kv.Key;
                         matchedAsset = kv.Value;
                     }
                 }
 
                 if (matchedAsset != null)
                 {
-                    ReleaseReferenceUnsafe(matchedKey, matchedAsset);
+                    ReleaseReferenceUnsafe(matchedAsset);
                 }
             }
         }
@@ -586,13 +588,13 @@ namespace RFramework
             AssetCacheKey key = new AssetCacheKey(NormalizeLocation(location), typeof(T));
             lock (loadLock)
             {
-                if (!loadedAssets.TryGetValue(key, out CachedAsset asset))
+                if (!loadedAssets.TryGetValue(key, out CachedAsset asset) || asset.CanRelease)
                 {
                     throw new RFrameworkException(
                         string.Format("Resource '{0}' with type '{1}' is not loaded.", location, typeof(T).FullName));
                 }
 
-                ReleaseReferenceUnsafe(key, asset);
+                ReleaseReferenceUnsafe(asset);
             }
         }
 
@@ -602,41 +604,7 @@ namespace RFramework
         /// </summary>
         public void UnloadUnusedAssets()
         {
-            // 收集所有引用计数为 0 的资源
-            List<CachedAsset> toRelease = new List<CachedAsset>();
-            lock (loadLock)
-            {
-                foreach (KeyValuePair<AssetCacheKey, CachedAsset> kv in loadedAssets)
-                {
-                    if (kv.Value.CanRelease)
-                    {
-                        toRelease.Add(kv.Value);
-                    }
-                }
-
-                foreach (CachedAsset asset in toRelease)
-                {
-                    loadedAssets.Remove(new AssetCacheKey(NormalizeLocation(asset.Location), asset.AssetType));
-                }
-            }
-
-            // 同时处理待回收队列
-            lock (loadLock)
-            {
-                while (releaseQueue.Count > 0)
-                {
-                    CachedAsset asset = releaseQueue.Dequeue();
-                    if (asset.CanRelease)
-                    {
-                        toRelease.Add(asset);
-                    }
-                }
-            }
-
-            for (int i = 0; i < toRelease.Count; i++)
-            {
-                ReleaseCachedAsset(toRelease[i]);
-            }
+            DrainReleases(int.MaxValue);
         }
 
         // ==================== 查询 ====================
@@ -655,7 +623,7 @@ namespace RFramework
             {
                 foreach (KeyValuePair<AssetCacheKey, CachedAsset> kv in loadedAssets)
                 {
-                    if (kv.Key.Location == normalized)
+                    if (kv.Key.Location == normalized && !kv.Value.CanRelease)
                     {
                         return true;
                     }
@@ -685,7 +653,10 @@ namespace RFramework
             {
                 lock (loadLock)
                 {
-                    return loadedAssets.Count;
+                    int count = loadedAssets.Count;
+                    foreach (CachedAsset queued in releaseQueue)
+                        if (queued.CanRelease) count--;
+                    return count;
                 }
             }
         }
@@ -714,25 +685,24 @@ namespace RFramework
         /// <param name="realElapseSeconds">真实流逝时间。</param>
         internal override void Tick(float elapseSeconds, float realElapseSeconds)
         {
-            // 处理待回收队列——每帧最多释放 5 个，避免尖峰
-            List<CachedAsset> toRelease = new List<CachedAsset>(5);
-            lock (loadLock)
+            DrainReleases(5);
+        }
+
+        private void DrainReleases(int limit)
+        {
+            lock (loadLock) limit = Math.Min(limit, releaseQueue.Count);
+            while (limit-- > 0)
             {
-                int maxReleasePerFrame = 5;
-                while (releaseQueue.Count > 0 && maxReleasePerFrame > 0)
+                CachedAsset asset;
+                lock (loadLock)
                 {
-                    CachedAsset asset = releaseQueue.Dequeue();
-                    if (asset.CanRelease)
-                    {
-                        toRelease.Add(asset);
-                    }
-
-                    maxReleasePerFrame--;
+                    if (releaseQueue.Count == 0) break;
+                    asset = releaseQueue.Dequeue();
+                    asset.Queued = false;
+                    if (!asset.CanRelease) continue;
+                    loadedAssets.Remove(asset.Key);
                 }
-            }
 
-            foreach (CachedAsset asset in toRelease)
-            {
                 ReleaseCachedAsset(asset);
             }
         }
@@ -742,19 +712,27 @@ namespace RFramework
         /// </summary>
         internal override void Stop()
         {
-            // 先标记关闭并取消模块级令牌：令所有在飞加载（含底层资源加载续体）
-            // 立即感知取消，避免关闭后写入已清空的缓存表（缓存"复活"）。
+            // 先标记关闭，阻止仍在进行的加载发布缓存。
             isShutdown = true;
-            moduleCts.Cancel();
 
             // 释放所有缓存的资源句柄
             List<CachedAsset> assetsToRelease;
+            List<PendingLoad> pending;
             lock (loadLock)
             {
                 assetsToRelease = new List<CachedAsset>(loadedAssets.Values);
                 loadedAssets.Clear();
+                pending = new List<PendingLoad>(pendingLoads.Values);
+                foreach (PendingLoad batch in pending)
+                    foreach (var waiter in batch.Waiters) waiter.TrySetCanceled();
                 pendingLoads.Clear();
                 releaseQueue.Clear();
+            }
+
+            foreach (PendingLoad batch in pending)
+            {
+                try { batch.Cancellation.Cancel(); }
+                catch (ObjectDisposedException) { }
             }
 
             foreach (CachedAsset asset in assetsToRelease)
@@ -768,8 +746,6 @@ namespace RFramework
             helper?.Destroy();
             isInitialized = false;
             initializationTask = null;
-
-            moduleCts.Dispose();
         }
 
         // ==================== 私有方法 ====================
@@ -796,35 +772,19 @@ namespace RFramework
                 throw new RFrameworkException("ResourceModule: Helper not set. Call SetHelper() before InitializeAsync.");
             }
         }
-
-        /// <summary>
-        /// 规范化资源路径作为缓存键：去除扩展名，使 "A" 与 "A.prefab" 映射到同一条缓存记录。
-        /// 仅当最后一个点号位于路径分隔符之后时才去除（避免误伤带点的目录名）。
-        /// 纯 C# 实现，不依赖 Unity API；仅用于框架缓存键，不影响传给底层辅助器的原始路径。
-        /// </summary>
-        private static string NormalizeLocation(string location)
+        private string NormalizeLocation(string location)
         {
-            if (string.IsNullOrEmpty(location))
-            {
-                return location;
-            }
-
-            int dot = location.LastIndexOf('.');
-            int separator = Math.Max(location.LastIndexOf('/'), location.LastIndexOf('\\'));
-            if (dot > separator)
-            {
-                return location.Substring(0, dot);
-            }
-
-            return location;
+            return helper is IResourceLocationNormalizer normalizer
+                ? normalizer.NormalizeLocation(location) : location;
         }
 
-        private void ReleaseReferenceUnsafe(AssetCacheKey key, CachedAsset asset)
+        private void ReleaseReferenceUnsafe(CachedAsset asset)
         {
             asset.RefCount--;
-            if (asset.RefCount <= 0)
+            // 延迟回收期间保留索引，重新加载可直接复用原句柄。
+            if (asset.RefCount == 0 && !asset.Queued && !isShutdown)
             {
-                loadedAssets.Remove(key);
+                asset.Queued = true;
                 releaseQueue.Enqueue(asset);
             }
         }
@@ -845,69 +805,6 @@ namespace RFramework
             asset.Asset = null;
         }
 
-        /// <summary>
-        /// 原子写入缓存并摘除等待者。后续请求只能看到已缓存结果或新的加载批次，
-        /// 不会加入一个即将完成但未收到通知的旧等待列表。
-        /// </summary>
-        private List<TaskCompletionSource<CachedAsset>> StoreLoadedAssetAndDetachWaiters(
-            AssetCacheKey key, CachedAsset asset)
-        {
-            lock (loadLock)
-            {
-                loadedAssets[key] = asset;
-                return DetachPendingLoadsUnsafe(key);
-            }
-        }
-
-        /// <summary>
-        /// 从并发加载表中摘除指定资源的全部等待者。
-        /// </summary>
-        private List<TaskCompletionSource<CachedAsset>> DetachPendingLoads(AssetCacheKey key)
-        {
-            lock (loadLock)
-            {
-                return DetachPendingLoadsUnsafe(key);
-            }
-        }
-
-        private List<TaskCompletionSource<CachedAsset>> DetachPendingLoadsUnsafe(AssetCacheKey key)
-        {
-            if (!pendingLoads.TryGetValue(key, out List<TaskCompletionSource<CachedAsset>> waiters))
-            {
-                return null;
-            }
-
-            pendingLoads.Remove(key);
-            return waiters;
-        }
-
-        /// <summary>
-        /// 在锁外完成等待者，避免用户 continuation 重入资源模块时占用 loadLock。
-        /// </summary>
-        private static void CompleteWaiters(List<TaskCompletionSource<CachedAsset>> waiters,
-            CachedAsset result, Exception exception, bool canceled)
-        {
-            if (waiters == null)
-            {
-                return;
-            }
-
-            foreach (TaskCompletionSource<CachedAsset> waiter in waiters)
-            {
-                if (canceled)
-                {
-                    waiter.TrySetCanceled();
-                }
-                else if (exception != null)
-                {
-                    waiter.TrySetException(exception);
-                }
-                else
-                {
-                    waiter.TrySetResult(result);
-                }
-            }
-        }
 
         /// <summary>
         /// 惰性获取事件模块引用。

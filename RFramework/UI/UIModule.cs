@@ -30,6 +30,7 @@ namespace RFramework
         /// 窗口栈（按层级排序存储）。
         /// </summary>
         private readonly List<IUIForm> windowStack = new List<IUIForm>();
+        private readonly List<IUIForm> updateSnapshot = new List<IUIForm>();
 
         /// <summary>
         /// 已打开 UI 的索引（assetName → IUIForm）。
@@ -321,7 +322,12 @@ namespace RFramework
                 return;
             }
 
+            // 回调可重入，先摘除旧登记，不能在回调后误删同名新窗口。
             bool isExternal = externalUIForms.Remove(assetName);
+            bool ownsAsset = uiAssets.Remove(assetName);
+            uiForms.Remove(assetName);
+            windowStack.Remove(uiForm);
+            pausedUIForms.Remove(uiForm);
 
             Exception closeFailure = null;
             try
@@ -334,21 +340,15 @@ namespace RFramework
             }
             finally
             {
-                uiForms.Remove(assetName);
-                windowStack.Remove(uiForm);
-                pausedUIForms.Remove(uiForm);
-
-                // 外部 UI 由场景或业务代码持有，模块只注销，不释放实例和资源。
-                if (!isExternal)
+                try
                 {
-                    uiHelper.ReleaseUI(uiForm.Handle);
-                    if (uiAssets.Remove(assetName))
-                    {
-                        resourceModule.UnloadAsset<object>(assetName);
-                    }
+                    if (!isExternal) uiHelper.ReleaseUI(uiForm.Handle);
                 }
-
-                ApplyFullScreenVisibility();
+                finally
+                {
+                    if (ownsAsset && !isExternal) resourceModule.UnloadAsset<object>(assetName);
+                    ApplyFullScreenVisibility();
+                }
             }
 
             if (eventModule != null)
@@ -537,13 +537,21 @@ namespace RFramework
         /// </summary>
         internal override void Tick(float elapseSeconds, float realElapseSeconds)
         {
-            for (int i = 0; i < windowStack.Count; i++)
+            updateSnapshot.AddRange(windowStack);
+            try
             {
-                IUIForm uiForm = windowStack[i];
-                if (!pausedUIForms.Contains(uiForm))
+                foreach (IUIForm form in updateSnapshot)
                 {
-                    uiForm.OnUpdate(elapseSeconds, realElapseSeconds);
+                    if (uiForms.TryGetValue(form.AssetName, out IUIForm current)
+                        && ReferenceEquals(current, form) && !pausedUIForms.Contains(form))
+                    {
+                        form.OnUpdate(elapseSeconds, realElapseSeconds);
+                    }
                 }
+            }
+            finally
+            {
+                updateSnapshot.Clear();
             }
         }
 

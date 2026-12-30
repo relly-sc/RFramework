@@ -28,15 +28,9 @@ namespace RFramework
         /// </summary>
         private IResourceModule resourceModule;
 
-        /// <summary>
-        /// 事件模块引用（预留）。
-        /// </summary>
-        private IEventModule eventModule;
-
-        /// <summary>
-        /// 对象池模块引用（预留）。
-        /// </summary>
-        private IPoolModule poolModule;
+        private long bgmGeneration;
+        private long effectsGeneration;
+        private long uiGeneration;
 
         /// <summary>
         /// 已加载的音频资源缓存（assetName → AudioClip）。
@@ -102,6 +96,7 @@ namespace RFramework
             {
                 muted = value;
                 ApplyBgmVolume();
+                (audioHelper as IAudioPlaybackControl)?.SetEffectsMuted(value);
             }
         }
 
@@ -135,15 +130,26 @@ namespace RFramework
         /// <inheritdoc/>
         public void SetHelper(IAudioHelper helper)
         {
+            if (audioHelper is IAudioPlaybackControl previous) previous.BgmEnded -= OnBgmEnded;
             audioHelper = helper;
+            if (helper is IAudioPlaybackControl control)
+            {
+                control.BgmEnded += OnBgmEnded;
+                control.SetEffectsMuted(muted);
+            }
+        }
+
+        private void OnBgmEnded()
+        {
+            // 保留句柄以便 Stop 仍能取消尚在等待的延时回调。
+            currentBgmAssetName = null;
+            bgmPaused = false;
         }
 
         /// <inheritdoc/>
-        public void SetDependencies(IResourceModule resourceModule, IEventModule eventModule, IPoolModule poolModule)
+        public void SetDependencies(IResourceModule resourceModule, IEventModule eventModule = null, IPoolModule poolModule = null)
         {
             this.resourceModule = resourceModule;
-            this.eventModule = eventModule;
-            this.poolModule = poolModule;
         }
 
         // ====== BGM ======
@@ -162,7 +168,7 @@ namespace RFramework
                 throw new RFrameworkException("Audio helper is not set.");
             }
 
-            // 停止旧 BGM（同时取消旧完成回调）
+            bgmGeneration++;
             if (currentBgmAssetName != null)
             {
                 StopBgmInternal();
@@ -187,7 +193,9 @@ namespace RFramework
             Action onComplete = null, CancellationToken ct = default)
         {
             ValidateAudioRequest(assetName, "BGM");
-            object audioAsset = await LoadAudioAssetAsync(assetName, ct);
+            ct.ThrowIfCancellationRequested();
+            long generation = ++bgmGeneration;
+            object audioAsset = await LoadAudioAssetAsync(assetName, ct, () => generation == bgmGeneration);
             ct.ThrowIfCancellationRequested();
 
             if (currentBgmAssetName != null)
@@ -208,7 +216,8 @@ namespace RFramework
         /// <inheritdoc/>
         public void StopBgm(float fadeOutSeconds = 0f)
         {
-            if (currentBgmAssetName == null)
+            bgmGeneration++;
+            if (bgmHandleId == 0)
             {
                 return;
             }
@@ -259,7 +268,7 @@ namespace RFramework
             object audioAsset = LoadAudioAsset(assetName);
             int handleId = nextHandleId++;
 
-            audioHelper.PlaySfx(handleId, audioAsset, GetFinalVolume(volume, SfxVolume),
+            audioHelper.PlaySfx(handleId, audioAsset, GetEffectVolume(volume, SfxVolume),
                 completeDelaySeconds, onComplete);
             return new AudioHandle(handleId, this);
         }
@@ -270,10 +279,11 @@ namespace RFramework
             CancellationToken ct = default)
         {
             ValidateAudioRequest(assetName, "SFX");
-            object audioAsset = await LoadAudioAssetAsync(assetName, ct);
+            long generation = effectsGeneration;
+            object audioAsset = await LoadAudioAssetAsync(assetName, ct, () => generation == effectsGeneration);
             ct.ThrowIfCancellationRequested();
             int handleId = nextHandleId++;
-            audioHelper.PlaySfx(handleId, audioAsset, GetFinalVolume(volume, SfxVolume),
+            audioHelper.PlaySfx(handleId, audioAsset, GetEffectVolume(volume, SfxVolume),
                 completeDelaySeconds, onComplete);
             return new AudioHandle(handleId, this);
         }
@@ -281,6 +291,7 @@ namespace RFramework
         /// <inheritdoc/>
         public void StopAllSfx()
         {
+            effectsGeneration++;
             audioHelper?.StopAllSfx();
         }
 
@@ -300,7 +311,7 @@ namespace RFramework
             }
 
             object audioAsset = LoadAudioAsset(assetName);
-            audioHelper.PlayUI(audioAsset, GetFinalVolume(volume, UIVolume));
+            audioHelper.PlayUI(audioAsset, GetEffectVolume(volume, UIVolume));
         }
 
         /// <inheritdoc/>
@@ -308,14 +319,18 @@ namespace RFramework
             CancellationToken ct = default)
         {
             ValidateAudioRequest(assetName, "UI");
-            object audioAsset = await LoadAudioAssetAsync(assetName, ct);
+            long generation = uiGeneration;
+            object audioAsset = await LoadAudioAssetAsync(assetName, ct, () => generation == uiGeneration);
             ct.ThrowIfCancellationRequested();
-            audioHelper.PlayUI(audioAsset, GetFinalVolume(volume, UIVolume));
+            audioHelper.PlayUI(audioAsset, GetEffectVolume(volume, UIVolume));
         }
 
         /// <inheritdoc/>
         public void StopAll()
         {
+            bgmGeneration++;
+            effectsGeneration++;
+            uiGeneration++;
             if (audioHelper == null)
             {
                 currentBgmAssetName = null;
@@ -326,6 +341,7 @@ namespace RFramework
 
             StopBgmInternal();
             audioHelper.StopAllSfx();
+            (audioHelper as IAudioPlaybackControl)?.StopUI();
         }
 
         /// <inheritdoc/>
@@ -370,6 +386,14 @@ namespace RFramework
             return Math.Clamp(volumeMultiplier * categoryVolume, 0f, 1f);
         }
 
+        private float GetEffectVolume(float volume, float category)
+        {
+            // 支持实时静音时保留原始音量，静音期间新播放的音效也能正确恢复。
+            return audioHelper is IAudioPlaybackControl
+                ? Math.Clamp(volume * category, 0f, 1f)
+                : GetFinalVolume(volume, category);
+        }
+
         /// <summary>
         /// 加载音频资源（优先从缓存获取，缓存未命中则通过辅助器加载）。
         /// </summary>
@@ -403,8 +427,9 @@ namespace RFramework
         /// <param name="assetName">音频资源路径。</param>
         /// <param name="ct">取消令牌。</param>
         /// <returns>音频资源对象。</returns>
+        /// <param name="isCurrent">播放请求在加载完成后是否仍然有效。</param>
         private async Task<object> LoadAudioAssetAsync(
-            string assetName, CancellationToken ct)
+            string assetName, CancellationToken ct, Func<bool> isCurrent)
         {
             if (loadedAudioAssets.TryGetValue(assetName, out object cached))
             {
@@ -422,6 +447,12 @@ namespace RFramework
             {
                 throw new RFrameworkException(
                     $"Audio asset '{assetName}' could not be loaded.");
+            }
+
+            if (!isCurrent() || ct.IsCancellationRequested)
+            {
+                resourceModule.UnloadAsset<object>(assetName);
+                throw new OperationCanceledException("Audio playback superseded or stopped.", ct);
             }
 
             if (loadedAudioAssets.TryGetValue(assetName, out object existing))
@@ -479,6 +510,7 @@ namespace RFramework
         internal override void Stop()
         {
             StopAll();
+            SetHelper(null);
             UnloadAllAssets();
         }
 

@@ -89,7 +89,8 @@ namespace RFramework
             if (callbackErrors != null)
             {
                 throw new RFrameworkException(
-                    $"TimerModule: {callbackErrors.Count} timer callback(s) threw exception(s).");
+                    $"TimerModule: {callbackErrors.Count} timer callback(s) threw exception(s).",
+                    new AggregateException(callbackErrors));
             }
         }
 
